@@ -4,6 +4,7 @@ export interface SummaryWork {
     readonly content: string;
     readonly instructions: string;
     readonly reference?: string;
+    readonly topic?: string;
     readonly minSummaryChars?: number;
     readonly maxSummaryChars?: number;
 }

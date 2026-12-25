@@ -824,3 +824,71 @@ test('Pi folds media only with a real summary and no image restore instruction',
         assert.doesNotMatch(result.text + summary,/external-probe|decompress|imageRef/);
     }, (_req, res) => { calls++; success(res); });
 });
+
+test("Pi compact keeps recent context bounded, full content and a separate topic", async () => {
+    let request!: { input: { content: string }[]; instructions: string };
+    await fixture(async (_base, settings) => {
+        const ctx = context(settings);
+        ctx.session.metadata.pluginAgent = "pi";
+        ctx.session.meta.summaryInstructions = "PACK_SENTINEL";
+        ctx.messages.push({ ...ctx.messages[1], id: "follow-up", text: "Keep testing " + "a".repeat(5000) });
+        ctx.messages.push({ ...ctx.messages[0], id: "progress", text: "Recent progress " + "😀".repeat(5000) });
+        const ref = ctx.session.state.messageRefs.byRaw.history;
+        const result = await applyConfiguredCompression({ ranges: [{ start: ref, end: ref, topic: "history" }] }, ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        const data = JSON.parse(request.input[0].content);
+        assert.ok(data.reference.length <= 4000);
+        assert.match(data.reference, /Current task/);
+        assert.match(data.reference, /Keep testing/);
+        assert.match(data.reference, /Recent progress/);
+        assert.ok(data.reference.isWellFormed());
+        assert.doesNotMatch(data.reference, /otherSummaries|submittedSummaryHint|Historical source/);
+        assert.ok(data.content.includes(RAW));
+        assert.equal(data.topic, "history");
+        assert.doesNotMatch(request.instructions, /PACK_SENTINEL|acp_status/);
+        assert.ok(request.instructions.includes(`AT MOST ${Math.floor(data.content.length * 0.2)} characters`));
+    }, (_req, res, body) => { request = body as typeof request; success(res); });
+});
+
+test("Pi compact distills only selected blocks without carrying unrelated summaries", async () => {
+    let request!: { input: { content: string }[]; instructions: string };
+    await fixture(async (_base, settings) => {
+        const ctx = context(settings);
+        ctx.session.metadata.pluginAgent = "pi";
+        ctx.messages = [0, 1, 2].map(i => ({ ...ctx.messages[0], id: `source-${i}` })).concat(ctx.messages[1]);
+        const { core, messages, config, session } = ctx;
+        const { state } = core.processTurn({ messages, state: session.state, config, tokenCount: 30000 });
+        session.state = core.applyCompression({ messages, state, config, ranges: messages.slice(0, 3).map(m => ({
+            startRef: state.messageRefs.byRaw[m.id], endRef: state.messageRefs.byRaw[m.id], summary: m.id + SUMMARY.repeat(9),
+        })) }).state;
+        const [first, second] = session.state.blocks;
+        const result = await applyConfiguredCompression({ ranges: [{ start: first.blockId, end: second.blockId }] }, ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        const data = JSON.parse(request.input[0].content);
+        assert.match(data.content, /source-0/);
+        assert.match(data.content, /source-1/);
+        assert.match(data.reference, /Current task/);
+        assert.doesNotMatch(data.reference, /source-2|submittedSummaryHint|otherSummaries/);
+        assert.match(request.instructions, /consolidate existing summaries/i);
+        assert.ok(request.instructions.includes(`AT MOST ${Math.floor(data.content.length * 0.15)} characters`));
+    }, (_req, res, body) => { request = body as typeof request; success(res); });
+});
+
+test("Pi dynamic target allows exactly twice the requested length", async () => {
+    for (const extra of [0, 1]) {
+        let calls = 0;
+        await fixture(async (_base, settings) => {
+            const ctx = context({ ...settings, lengthTolerance: 2 });
+            ctx.session.metadata.pluginAgent = "pi";
+            const ref = ctx.session.state.messageRefs.byRaw.history;
+            const result = await applyConfiguredCompression({ ranges: [{ start: ref, end: ref }] }, ctx);
+            assert.equal(result.outcome, "applied", result.text);
+            assert.equal(calls, 1 + extra);
+        }, (_req, res, body) => {
+            const target = Number(/AT MOST (\d+) characters/.exec(String(body.instructions))?.[1]);
+            const output_text = ++calls === 1 ? SUMMARY.padEnd(target * 2 + extra, "x") : SUMMARY;
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ status: "completed", output_text }));
+        });
+    }
+});
