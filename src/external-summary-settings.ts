@@ -26,6 +26,8 @@ export interface ExternalSummarySettings {
     enabled: boolean;
     targets: ExternalSummaryTarget[];
     budget: SummaryBudget;
+    /** Acceptance multiplier for external compress only; never changes the prompt or byte limit. */
+    lengthTolerance?: number;
     /** [#2657] Shared summary-queue pool size while this chain's work is in
      *  flight: integer [SUMMARY_CONCURRENCY_MIN, SUMMARY_CONCURRENCY_MAX],
      *  default SUMMARY_CONCURRENCY_DEFAULT. Absent → the executor's base
@@ -49,6 +51,7 @@ export interface ExternalSummaryChain {
     enabled: boolean;
     targets: string[];
     budget?: SummaryBudget;
+    lengthTolerance?: number;
     concurrency?: number;
     autoFold?: boolean;
     autoFoldTargetTokens?: number;
@@ -97,6 +100,14 @@ const AUTO_FOLD_TARGET_MAX = 10_000_000;
  *  (latency + quota + cache invalidation) outweighs the saving — a sub-floor
  *  target used to burn such marginal folds on EVERY request (fold storm). */
 export const AUTO_FOLD_MIN_BENEFIT_TOKENS = 4_096;
+
+function parseLengthTolerance(value: unknown): { lengthTolerance?: number } {
+    if (value === undefined) return {};
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > 2) {
+        throw new Error("External summary lengthTolerance must be between 1 and 2");
+    }
+    return { lengthTolerance: value };
+}
 
 /** [#autoFold] Both parsers share the exact switch/target semantics: the
  *  target is only meaningful with the switch on; the switch defaults to
@@ -170,7 +181,7 @@ function noteAutoFoldIgnored(settings: Record<string, unknown>): void {
  *  against the providers table at expansion time (expandExternalSummaryChain). */
 export function parseExternalSummaryChain(value: unknown): ExternalSummaryChain {
     const settings = object(value);
-    knownKeys(settings, ["enabled", "targets", "budget", "concurrency", "autoFold", "autoFoldTargetTokens"]);
+    knownKeys(settings, ["enabled", "targets", "budget", "lengthTolerance", "concurrency", "autoFold", "autoFoldTargetTokens"]);
     if (settings.enabled !== undefined && typeof settings.enabled !== "boolean") throw new Error("External summary enabled must be boolean");
     const enabled = settings.enabled === true;
     if (!enabled) {
@@ -190,7 +201,7 @@ export function parseExternalSummaryChain(value: unknown): ExternalSummaryChain 
         if (slash <= 0 || slash === target.length - 1) throw new Error(`External summary target "${target}" must reference a provider and model as "provider/model"`);
         return target;
     });
-    return { enabled, targets, budget: parseBudget(settings.budget), ...parseConcurrency(settings), ...parseAutoFold(settings) };
+    return { enabled, targets, budget: parseBudget(settings.budget), ...parseLengthTolerance(settings.lengthTolerance), ...parseConcurrency(settings), ...parseAutoFold(settings) };
 }
 
 /** Expand chain references against the named providers table. THROWS on an
@@ -221,8 +232,8 @@ export function expandExternalSummaryChain(chain: ExternalSummaryChain, recipes:
         const credentialRef = recipe.apiKeyEnv ? `env:${recipe.apiKeyEnv}` : `secret:${recipe.credentialRef}`;
         return { name, protocol: recipe.api, url: derivedSummaryEndpoint(recipe, model, stream), model, ...(inlineKey !== undefined ? { apiKey: inlineKey } : { credentialRef }), contextWindow, outputTokens, stream };
     });
-    return { enabled: true, targets, budget: chain.budget ?? SUMMARY_DEFAULT_BUDGET
-        , ...(chain.concurrency !== undefined ? { concurrency: chain.concurrency } : {}), ...parseAutoFold(chain as unknown as Record<string, unknown>) };
+    return { enabled: true, targets, budget: chain.budget ?? SUMMARY_DEFAULT_BUDGET,
+        ...parseLengthTolerance(chain.lengthTolerance), ...(chain.concurrency !== undefined ? { concurrency: chain.concurrency } : {}), ...parseAutoFold(chain as unknown as Record<string, unknown>) };
 }
 
 /** Derive the full request endpoint from a recipe's baseUrl + api type —
@@ -257,7 +268,7 @@ function derivedSummaryEndpoint(recipe: NamedProviderRecipe, model: string, stre
 export function parseExternalSummarySettings(value: unknown, options: { inlineKeys?: boolean } = {}): ExternalSummarySettings {
     const inlineKeys = options.inlineKeys === true;
     const settings = object(value);
-    knownKeys(settings, ["enabled", "targets", "budget", "concurrency", "autoFold", "autoFoldTargetTokens"]);
+    knownKeys(settings, ["enabled", "targets", "budget", "lengthTolerance", "concurrency", "autoFold", "autoFoldTargetTokens"]);
     if (settings.enabled !== undefined && typeof settings.enabled !== "boolean") throw new Error("External summary enabled must be boolean");
     const enabled = settings.enabled === true;
     if (!enabled) {
@@ -301,7 +312,7 @@ export function parseExternalSummarySettings(value: unknown, options: { inlineKe
         }
         return { name, protocol, url: url.href, model, ...(inlineKey !== undefined ? { apiKey: inlineKey } : { credentialRef }), contextWindow, outputTokens, stream: target.stream === true };
     });
-    return { enabled: true, targets, budget: parseBudget(settings.budget), ...parseConcurrency(settings), ...parseAutoFold(settings) };
+    return { enabled: true, targets, budget: parseBudget(settings.budget), ...parseLengthTolerance(settings.lengthTolerance), ...parseConcurrency(settings), ...parseAutoFold(settings) };
 }
 
 const seenExpansionWarnings = new Set<string>();

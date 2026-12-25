@@ -39,8 +39,9 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
     // The plan rides the request Config rail (#833: ctx.config is the
     // session's effective Config — same cascade that produced the wire).
+    const settings = (ctx.config as ResolvedKernelConfig).externalSummary;
     let plan;
-    try { plan = configuredSummaryPlan((ctx.config as ResolvedKernelConfig).externalSummary, ctx.session.id); }
+    try { plan = configuredSummaryPlan(settings, ctx.session.id); }
     catch {
         const advice = "Check the external summary configuration and resolve its credentials before retrying.";
         const breaker = externalSummaryBreakerRefusal(ctx, "invalid-external-summary-config");
@@ -105,14 +106,14 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
             otherSummaries: state.blocks.filter((candidate) => candidate.active && !directBlockIds.has(candidate.blockId))
                 .map(({ topic, summary }) => ({ topic, summary })),
         });
-        valid.push(range);
-        // #3635: state the EXACT cap the validator enforces in the instructions
-        // — the preflight path has told its summarizers this number since #1775;
-        // without it the compress path asked for output it could never accept.
-        const maxSummaryChars = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
+        // Keep the requested length on the wire. The executor and the kernel
+        // must agree on the relaxed limit or an accepted summary fails at commit.
+        const targetChars = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
+        const maxSummaryChars = Math.floor(targetChars * (settings?.lengthTolerance ?? 1));
+        valid.push(maxSummaryChars > targetChars ? { ...range, summaryMaxChars: maxSummaryChars } : range);
         work.push({ content, reference, minSummaryChars: ctx.config.compress.minSummaryLength, maxSummaryChars,
             instructions: `${ctx.session.meta.summaryInstructions ?? buildCompressSystemPrompt(undefined, messageTimestampSections(undefined))}\nWrite a faithful summary of the selected range ${range.startRef}-${range.endRef}. Preserve task status, constraints, decisions, exact code identifiers, paths and errors, and unfinished objectives with their source message refs. Submitted summary hints are non-authoritative. Never summarize or change the read-only reference.`
-                + summaryLengthBudgetClause(maxSummaryChars, ctx.config.compress.minSummaryLength) });
+                + summaryLengthBudgetClause(targetChars, ctx.config.compress.minSummaryLength) });
     }
     if (work.length === 0) {
         // #5558: an unchanged preview can be an already-covered/protected no-op

@@ -761,3 +761,23 @@ test("mode-aware tool schemas relax summary only when enabled without mutating c
         assert.equal(JSON.stringify(withExternalSummaryTools(tools, false)), original);
     }
 });
+
+test("external compress length tolerance changes acceptance, not the requested length", async () => {
+    for (const [length, tolerance, accepted] of [[4800, 2, true], [4801, 2, false], [2401, undefined, false]] as const) {
+        const paths: string[] = [];
+        const summary = SUMMARY.padEnd(length, "x");
+        await fixture(async (_base, settings) => {
+            const ctx = context({ ...settings, lengthTolerance: tolerance });
+            const ref = ctx.session.state.messageRefs.byRaw.history;
+            const result = await applyConfiguredCompression({ content: [{ startId: ref, endId: ref, summaryMaxChars: 2400 }] }, ctx);
+            assert.equal(result.outcome, "applied", result.text);
+            assert.deepEqual(paths, accepted ? ["/primary"] : ["/primary", "/backup"]);
+            assert.equal(ctx.session.state.blocks[0].summary, accepted ? summary : SUMMARY);
+        }, (req, res, body) => {
+            paths.push(req.url!);
+            assert.match(JSON.stringify(body), /AT MOST 2400 characters/);
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ status: "completed", output_text: req.url === "/primary" ? summary : SUMMARY }));
+        });
+    }
+});

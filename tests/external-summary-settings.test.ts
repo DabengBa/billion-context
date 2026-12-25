@@ -401,3 +401,10 @@ test("autoFold set on a disabled chain warns instead of silently no-oping", () =
         setLogCapture(null);
     }
 });
+
+test("length tolerance survives provider expansion and runtime validation", () => {
+    const config = { enabled: true, targets: ["glm/glm-4.9-flash"], lengthTolerance: 2 };
+    const expanded = expandExternalSummaryChain(parseExternalSummaryChain(config), recipes);
+    assert.equal(parseExternalSummarySettings(expanded).lengthTolerance, 2);
+    assert.throws(() => parseExternalSummaryChain({ ...config, lengthTolerance: 0 }), /lengthTolerance/);
+});
