@@ -159,13 +159,9 @@ async function applySummaryPlan(input: unknown, ctx: RewriteCtx, callId?: string
         // must agree on the relaxed limit or an accepted summary fails at commit.
         const { minSummaryLength, maxSummaryLength } = ctx.config.compress;
         const distill = pi && blocks.every(b => b.directBlockIds.length > 0 && b.directMessageIds.length === 0);
-        const limit = Math.min(range.summaryMaxChars ?? Infinity, maxSummaryLength);
-        let targetChars = limit;
-        if (pi) {
-            const scaled = Math.floor(content.length * (distill ? 0.15 : 0.2));
-            const goal = Math.max(minSummaryLength, 450, Math.min(distill ? 6000 : 8000, scaled));
-            targetChars = Math.min(limit, goal);
-        }
+        const targetChars = pi
+            ? Math.max(minSummaryLength, 450, Math.floor(content.length * (distill ? 0.15 : 0.2)))
+            : Math.min(range.summaryMaxChars ?? Infinity, maxSummaryLength);
         const maxSummaryChars = Math.floor(targetChars * (settings?.lengthTolerance ?? 1));
         valid.push(pi || maxSummaryChars > targetChars ? { ...range, summaryMaxChars: maxSummaryChars } : range);
         const instructions = pi ? PI_SUMMARY + (distill ? PI_DISTILL : "") :

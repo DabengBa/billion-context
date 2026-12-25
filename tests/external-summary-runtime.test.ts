@@ -830,6 +830,7 @@ test("Pi compact keeps recent context bounded, full content and a separate topic
     await fixture(async (_base, settings) => {
         const ctx = context(settings);
         ctx.session.metadata.pluginAgent = "pi";
+        ctx.messages[0].text = RAW.repeat(18);
         ctx.session.meta.summaryInstructions = "PACK_SENTINEL";
         ctx.messages.push({ ...ctx.messages[1], id: "follow-up", text: "Keep testing " + "a".repeat(5000) });
         ctx.messages.push({ ...ctx.messages[0], id: "progress", text: "Recent progress " + "😀".repeat(5000) });
@@ -843,7 +844,8 @@ test("Pi compact keeps recent context bounded, full content and a separate topic
         assert.match(data.reference, /Recent progress/);
         assert.ok(data.reference.isWellFormed());
         assert.doesNotMatch(data.reference, /otherSummaries|submittedSummaryHint|Historical source/);
-        assert.ok(data.content.includes(RAW));
+        assert.ok(data.content.includes(RAW.repeat(18)));
+        assert.ok(data.content.length * 0.2 > 20000);
         assert.equal(data.topic, "history");
         assert.doesNotMatch(request.instructions, /PACK_SENTINEL|acp_status/);
         assert.ok(request.instructions.includes(`AT MOST ${Math.floor(data.content.length * 0.2)} characters`));
@@ -855,16 +857,17 @@ test("Pi compact distills only selected blocks without carrying unrelated summar
     await fixture(async (_base, settings) => {
         const ctx = context(settings);
         ctx.session.metadata.pluginAgent = "pi";
-        ctx.messages = [0, 1, 2].map(i => ({ ...ctx.messages[0], id: `source-${i}` })).concat(ctx.messages[1]);
+        ctx.messages = [0, 1, 2].map(i => ({ ...ctx.messages[0], text: RAW.repeat(8), id: `source-${i}` })).concat(ctx.messages[1]);
         const { core, messages, config, session } = ctx;
         const { state } = core.processTurn({ messages, state: session.state, config, tokenCount: 30000 });
         session.state = core.applyCompression({ messages, state, config, ranges: messages.slice(0, 3).map(m => ({
-            startRef: state.messageRefs.byRaw[m.id], endRef: state.messageRefs.byRaw[m.id], summary: m.id + SUMMARY.repeat(9),
+            startRef: state.messageRefs.byRaw[m.id], endRef: state.messageRefs.byRaw[m.id], summary: m.id + SUMMARY.repeat(110), summaryMaxChars: 30000,
         })) }).state;
         const [first, second] = session.state.blocks;
         const result = await applyConfiguredCompression({ ranges: [{ start: first.blockId, end: second.blockId }] }, ctx);
         assert.equal(result.outcome, "applied", result.text);
         const data = JSON.parse(request.input[0].content);
+        assert.ok(data.content.length * 0.15 > 6000);
         assert.match(data.content, /source-0/);
         assert.match(data.content, /source-1/);
         assert.match(data.reference, /Current task/);
