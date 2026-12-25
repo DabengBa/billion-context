@@ -13,6 +13,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME, RULE_TOOL_NAME } from "./compress-tool.js";
+import { piContextActive } from "./external-summary-surface.js";
 import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { effectiveRulesEnabled } from "./rules-feature.js";
 import { log as loggerLog } from "./logger.js";
@@ -56,6 +57,7 @@ export function storeEffectiveAbsorb(session: Session, config: Config): void {
 }
 
 export function isProxyToolFor(name: string, session: Session | undefined, config: Config): boolean {
+    if (name === "recall" && piContextActive(session, config)) return true;
     if (PROXY_TOOL_NAMES.has(name)) return true;
     // #3400: acp_read_original_image executes server-side on EVERY lane — even
     // where it is not registered in the manifest (codex) a hallucinated call

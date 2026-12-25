@@ -781,3 +781,46 @@ test("external compress length tolerance changes acceptance, not the requested l
         });
     }
 });
+
+test("Pi ranges use the external chain, protect originals and recall them after folding", async () => {
+    let calls = 0;
+    await fixture(async (_base, settings) => {
+        const ctx = context({ ...settings, lengthTolerance: 2 });
+        ctx.session.metadata.pluginAgent = "pi";
+        const ref = ctx.session.state.messageRefs.byRaw.history;
+        const range = { start: ref, end: ref, topic: "history" };
+        const input = { ranges: [range] };
+        for (const args of [{ ...input, summary: "not authoritative" }, { ranges: [{ ...range, summaryMaxChars: 1 }] }]) {
+            assert.equal((await executeProxyToolAsync("compress", args, ctx)).outcome, "refused");
+        }
+        assert.equal((await executeProxyToolAsync("compress", input, ctx, undefined, undefined, AbortSignal.abort())).outcome, "refused");
+        assert.equal(ctx.session.state.blocks.length, 0);
+        assert.equal(calls, 0);
+        const result = await executeProxyToolAsync("compress", input, ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        assert.equal(calls, 1);
+        assert.equal(ctx.session.state.blocks[0].summary, SUMMARY);
+        ctx.messages = [];
+        const restored = await executeProxyToolAsync("recall", { query: ctx.session.state.blocks[0].blockId }, ctx);
+        assert.ok(restored.text.includes(RAW));
+        assert.doesNotMatch(restored.text, /fresh summary|decompress/);
+    }, (_req, res) => { calls++; success(res); });
+});
+
+test('Pi folds media only with a real summary and no image restore instruction', async () => {
+    let calls = 0;
+    await fixture(async (_base, settings) => {
+        const ctx = context(settings);
+        ctx.session.metadata.pluginAgent = 'pi';
+        Object.assign(ctx.messages[0], { rawAnthropicBlock: { type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } } });
+        const ref = ctx.session.state.messageRefs.byRaw.history;
+        const result = await executeProxyToolAsync('compress', {ranges:[{start:ref,end:ref}]}, ctx);
+        assert.equal(result.outcome, 'applied', result.text);
+        assert.equal(calls, 1);
+        const summary = ctx.session.state.blocks[0].summary;
+        assert.ok(summary.includes(SUMMARY));
+        assert.match(summary,/MEDIA REFS/);
+        assert.match(summary,/folded images/);
+        assert.doesNotMatch(result.text + summary,/external-probe|decompress|imageRef/);
+    }, (_req, res) => { calls++; success(res); });
+});

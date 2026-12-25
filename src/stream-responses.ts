@@ -1,3 +1,5 @@
+import { piContextActive } from "./external-summary-surface.js";
+import { resolvePiRecall } from "./decompress-shared.js";
 import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
@@ -48,7 +50,10 @@ function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<J
     const noteParts: string[] = [];
     const keep: Record<string, unknown>[] = [];
     for (const item of b.output) {
-        if (item.type === "function_call" && item.name === COMPRESS_TOOL_NAME) {
+        if (item.type === "function_call" && item.name === "recall" && piContextActive(ctx.session, ctx.config)) {
+            converted = true;
+            noteParts.push(resolvePiRecall(item.arguments, ctx).text);
+        } else if (item.type === "function_call" && item.name === COMPRESS_TOOL_NAME) {
             converted = true;
             noteParts.push(yield { name: COMPRESS_TOOL_NAME, args: String(item.arguments ?? ""), id: typeof item.call_id === "string" ? item.call_id : undefined });
         } else {

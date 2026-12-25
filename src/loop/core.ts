@@ -30,7 +30,8 @@ import { executeReadOriginalImage } from "../image-rescale.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
-import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
+import { piContextActive } from "../external-summary-surface.js";
+import { executeSearchContextTarget, resolveDecompress, resolvePiRecall } from "../decompress-shared.js";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
@@ -414,6 +415,7 @@ export interface ExtractedTextTriggers {
  * has no signature contract to violate.
  */
 export interface ParseStreamOpts {
+    piRecall?: boolean;
     upstreamSignsThinking?: boolean;
 }
 
@@ -473,6 +475,7 @@ export function executeProxyTool(
         const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
         return applyRanges(parseCompressInput(input, callId), ctx);
     }
+    if (toolName === "recall" && piContextActive(ctx.session, ctx.config)) return resolvePiRecall(args, ctx);
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
     }
@@ -978,7 +981,7 @@ export async function* runCompressLoop(
                 // stateful bytes. Tell the adapter whether this upstream is known to
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
-                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
+                const parseOpts: ParseStreamOpts = { piRecall: piContextActive(ctx.session, ctx.config), upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
                     if (ev.kind === "text") {

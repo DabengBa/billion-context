@@ -169,6 +169,7 @@ function hasRangeArgs(args: Record<string, unknown>): boolean {
 export function resolveDecompress(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
+    localRecall = false,
 ): ProxyToolResult {
     // #1995: image recovery is a distinct mode selected by a VALID imageRef — a
     // non-blank string (mNNNNN ref or "list"), independent of blockId/range,
@@ -193,6 +194,7 @@ export function resolveDecompress(
     const blockId = rawBlockId.trim();
     const block = ctx.core.decompress(blockId, ctx.session.state);
     if (!block) {
+        if (localRecall) return toolFail(`[Block ${blockId} not found in this session; search by keyword instead.]`);
         // Removed-from-state blocks (the #2695 reap path, or a future archive
         // that drops blocks) still carry their preCompactionArchive entry: fail
         // with the real reason instead of the misleading "not found" — the
@@ -205,6 +207,7 @@ export function resolveDecompress(
     }
     const archived = preCompactionArchiveOf(ctx.session);
     if (archived[blockId] !== undefined) {
+        if (localRecall) return toolFail(`[Block ${blockId} archived; search by keyword instead.]`);
         return toolFail(`[decompress FAILED: block ${blockId} is a pre-compaction archive — its content was in the history BEFORE the client's native compaction and is no longer reachable (replaced by the client's compaction summary). decompress is unavailable for archived blocks.]`);
     }
     // #1712: blank/whitespace range fields mean "unspecified" — hosts and models
@@ -220,7 +223,7 @@ export function resolveDecompress(
     const cached = blockContentSnapshot(ctx.session.blockContents, block);
     let body: string;
     let count: number;
-    if (cached) {
+    if (cached && (!localRecall || (cached.full.text && cached.full.count >= block.effectiveMessageIds.length))) {
         // Honor the full flag: `one` = direct msgs + nested child summaries,
         // `full` = all original messages. Returning the cached full text
         // unconditionally would break the default one-level semantics.
@@ -231,6 +234,9 @@ export function resolveDecompress(
         count = view.count;
     } else {
         const collected = collectBlockContent(ctx.session.state, block, ctx.compressMessages ?? ctx.messages, { full });
+        if (localRecall && (!collected.text || collected.count < block.effectiveMessageIds.length)) {
+            return toolFail(`[Block ${blockId}: complete originals unavailable. Search by keyword instead.]`);
+        }
         body = collected.text || block.summary;
         count = collected.count;
     }
@@ -239,19 +245,8 @@ export function resolveDecompress(
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
     const toFileOut = toFilePointer(args, ctx, header, body);
     if (toFileOut !== null) return toFileOut;
-    const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
-    const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
-    if (outPath) {
-        try {
-            mkdirSync(dirname(outPath), { recursive: true });
-            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
-            reapTempFiles();
-            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
-        } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
-        }
-    }
+    const file = spillLargeRestore(blockId, header, body);
+    if (file) return file;
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
     // whole-block restore hands the block's re-summarization material back to
     // the model via this tool result, and the client keeps tool results in its
@@ -272,6 +267,7 @@ export function resolveDecompress(
         markDirty(ctx.session);
         ctx.log(`[acp-decompress-inline] ${blockId}: flagged restoredInline${marked.result?.restoredStartRef ? ` (${marked.result.restoredStartRef}–${marked.result.restoredEndRef})` : ""}`);
     }
+    if (localRecall) return toolOk(`${header}\n${body}`);
     return toolOk(`${header}\n${body}\n\n${refoldHint(blockId, marked.result)}`);
 }
 
@@ -872,4 +868,62 @@ export function executeSearchContextTarget(
     // Store-only sessions have no Session object in memory — their folded
     // originals are not reachable here; the search degrades to summaries.
     return executeSearchContext(args, core, foreign, requested, undefined, resident ? originalTextsOf(resident) : undefined);
+}
+
+function spillLargeRestore(blockId: string, header: string, body: string): ProxyToolResult | undefined {
+    const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
+    const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
+    if (outPath) {
+        try {
+            mkdirSync(dirname(outPath), { recursive: true });
+            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
+            reapTempFiles();
+            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
+        } catch (e) {
+            return exportFailureReceipt(outPath, e, body);
+        }
+    }
+}
+
+/** Pi's recall is deliberately local to the current session. */
+export function resolvePiRecall(input: unknown, ctx: ProxyToolCtx): ProxyToolResult {
+    if (typeof input === "string") {
+        try { input = JSON.parse(input); } catch { return toolFail("[recall FAILED: invalid arguments]"); }
+    }
+    const args = input as Record<string, unknown>;
+    if (!args || Object.keys(args).some(key => key !== "query")) return toolFail("[recall FAILED: provide only query]");
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (!query) return toolFail("[recall FAILED: query is required]");
+    const ref = parseBoundary(query);
+    if (!ref) {
+        const result = executeSearchContext({ query }, ctx.core, ctx.session.state, undefined, undefined, originalTextsOf(ctx.session));
+        return { ...result, text: result.text.replace(/decompress (b\d+) restores it/g, "recall $1 restores it").replace(/decompress the block/g, "recall the block").replace(/pass limit:\d+ to see the rest/g, "refine your query") };
+    }
+    const state = ctx.session.state;
+    if (ref.kind === "block") {
+        const id = `b${ref.numericId}`;
+        return resolveDecompress({ blockId: id, full: true }, ctx, true);
+    }
+    const canonical = `m${String(ref.numericId).padStart(5, "0")}`;
+    const raw = state.messageRefs.byRef[ref.raw] ?? state.messageRefs.byRef[canonical];
+    if (!raw) return toolFail(`[Message ${canonical} not found in this session; search by keyword instead.]`);
+    const msg = (ctx.compressMessages ?? ctx.messages).find((m) => m.id === raw);
+    let body = msg?.text;
+    if (body === undefined) {
+        for (const block of state.blocks) {
+            if (!block.effectiveMessageIds.includes(raw)) continue;
+            const text = blockContentSnapshot(ctx.session.blockContents, block)?.full.text;
+            if (!text) continue;
+            const entries = text.split(/\n\n(?=\[(?:user|assistant|system|tool)(?: • [^\]]+)?\]\n\x3cacp\b)/);
+            const entry = entries.find((part) => new RegExp(`^\\[[^\\]]+\\]\\n\\x3cacp\\b[^\\x3e]*\\x3e${canonical}\\x3c/`).test(part));
+            if (entry) { body = entry; break; }
+        }
+    }
+    if (body === undefined) {
+        const candidates = state.blocks.filter((b) => b.effectiveMessageIds.includes(raw)).map((b) => b.blockId);
+        return toolFail(`[Message ${canonical} not found${candidates.length ? `; try recall with ${candidates.join(", ")}` : " in this session"}]`);
+    }
+    const header = `[Message ${canonical}]`;
+    return spillLargeRestore(canonical, header, body) ?? toolOk(`${header}\n${body}`);
 }

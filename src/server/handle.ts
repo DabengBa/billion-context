@@ -3051,6 +3051,7 @@ async function handleRequest(
         // #3270), so there the annotation degrades to size-only.
         // #3686: host policy, not wire profile — declared plugin hosts register bili's tools natively.
         const imageRescaleArmed = imageRescaleEnabled()
+            && !(pluginAgent === "pi" && externalSummaryEnabled(reqConfig))
             && !(protocol === "responses" && isCodexHost(req.headers))
             && ((opts.compress.injectTool && storeChannelOk) || pluginMode);
         storeEffectiveImageRescale(session, imageRescaleArmed || undefined);
