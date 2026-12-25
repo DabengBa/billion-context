@@ -825,22 +825,26 @@ test('Pi folds media only with a real summary and no image restore instruction',
     }, (_req, res) => { calls++; success(res); });
 });
 
-test("Pi compact keeps recent context bounded, full content and a separate topic", async () => {
+test("Pi compact keeps range-local context bounded, full content and a separate topic", async () => {
     let request!: { input: { content: string }[]; instructions: string };
     await fixture(async (_base, settings) => {
         const ctx = context(settings);
         ctx.session.metadata.pluginAgent = "pi";
         ctx.messages[0].text = RAW.repeat(18);
         ctx.session.meta.summaryInstructions = "PACK_SENTINEL";
-        ctx.messages.push({ ...ctx.messages[1], id: "follow-up", text: "Keep testing " + "a".repeat(5000) });
-        ctx.messages.push({ ...ctx.messages[0], id: "progress", text: "Recent progress " + "😀".repeat(5000) });
+        const [history, task] = ctx.messages;
+        ctx.messages = [task, { ...task, id: "follow-up", text: "Keep testing " + "😀".repeat(5000) + " no deployment" },
+            history, { ...history, id: "progress", text: "Recent progress" }, { ...task, id: "next", text: "unrelated" }];
+        ctx.session.state = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 50000 }).state;
         const ref = ctx.session.state.messageRefs.byRaw.history;
         const result = await applyConfiguredCompression({ ranges: [{ start: ref, end: ref, topic: "history" }] }, ctx);
         assert.equal(result.outcome, "applied", result.text);
         const data = JSON.parse(request.input[0].content);
         assert.ok(data.reference.length <= 4000);
         assert.match(data.reference, /Current task/);
-        assert.match(data.reference, /Keep testing/);
+        assert.match(data.reference, /Current task[\s\S]*Keep testing[\s\S]*omitted[\s\S]*no deployment[\s\S]*Recent progress/);
+        assert.ok(data.reference.includes(ctx.session.state.messageRefs.byRaw["follow-up"]));
+        assert.doesNotMatch(data.reference, /unrelated/);
         assert.match(data.reference, /Recent progress/);
         assert.ok(data.reference.isWellFormed());
         assert.doesNotMatch(data.reference, /otherSummaries|submittedSummaryHint|Historical source/);
@@ -857,7 +861,7 @@ test("Pi compact distills only selected blocks without carrying unrelated summar
     await fixture(async (_base, settings) => {
         const ctx = context(settings);
         ctx.session.metadata.pluginAgent = "pi";
-        ctx.messages = [0, 1, 2].map(i => ({ ...ctx.messages[0], text: RAW.repeat(8), id: `source-${i}` })).concat(ctx.messages[1]);
+        ctx.messages = [0, 1, 2].map((i): CoreMessage => ({ ...ctx.messages[0], text: RAW.repeat(8), id: `source-${i}` })).concat(ctx.messages[1]);
         const { core, messages, config, session } = ctx;
         const { state } = core.processTurn({ messages, state: session.state, config, tokenCount: 30000 });
         session.state = core.applyCompression({ messages, state, config, ranges: messages.slice(0, 3).map(m => ({
@@ -870,8 +874,7 @@ test("Pi compact distills only selected blocks without carrying unrelated summar
         assert.ok(data.content.length * 0.15 > 6000);
         assert.match(data.content, /source-0/);
         assert.match(data.content, /source-1/);
-        assert.match(data.reference, /Current task/);
-        assert.doesNotMatch(data.reference, /source-2|submittedSummaryHint|otherSummaries/);
+        assert.equal(data.reference, undefined, "no associated user turn; do not borrow the next task");
         assert.match(request.instructions, /consolidate existing summaries/i);
         assert.ok(request.instructions.includes(`AT MOST ${Math.floor(data.content.length * 0.15)} characters`));
     }, (_req, res, body) => { request = body as typeof request; success(res); });
@@ -894,4 +897,45 @@ test("Pi dynamic target allows exactly twice the requested length", async () => 
             res.end(JSON.stringify({ status: "completed", output_text }));
         });
     }
+});
+
+test("Pi batch samples each turn independently without clipping tool output", async () => {
+    const sent: { content: string; reference: string }[] = [];
+    await fixture(async (_base, settings) => {
+        const ctx = context(settings);
+        ctx.session.metadata.pluginAgent = "pi";
+        ctx.config.turnAligned = true;
+        const output = "BEGIN" + RAW.repeat(4) + "END";
+        const [assistant, user] = ctx.messages;
+        ctx.messages = [
+            { ...user, id: "a", text: "Investigate A" },
+            { id: "call", role: "assistant", contentType: "tool-call", toolCallId: "x", toolName: "bash", text: "command args" },
+            { id: "result", role: "tool", contentType: "tool-result", toolCallId: "x", toolName: "bash", text: output },
+            { ...user, id: "steer", text: "Read only" },
+            { ...assistant, id: "work", text: "A evidence " + RAW },
+            { id: "extra-call", role: "assistant", contentType: "tool-call", toolCallId: "y", toolName: "bash", text: "outside args" },
+            { id: "extra-result", role: "tool", contentType: "tool-result", toolCallId: "y", toolName: "bash", text: "outside log" },
+            { ...assistant, id: "done", text: "Conclusion A" },
+            { ...user, id: "b", text: "Investigate B" },
+            { ...assistant, id: "work2", text: "B evidence " + RAW },
+            { ...assistant, id: "long", text: "Oversize conclusion " + RAW },
+            { ...user, id: "next", text: "Unrelated C" },
+        ];
+        const { core, session, messages, config } = ctx;
+        session.state = core.processTurn({ messages, state: session.state, config, tokenCount: 30000 }).state;
+        const refs = session.state.messageRefs.byRaw;
+        const result = await applyConfiguredCompression({ ranges: [{ start: refs.call, end: refs.work }, { start: refs.work2, end: refs.work2 }] }, ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        assert.equal(sent.length, 2);
+        const a = sent.find(d => d.content.includes("BEGIN"))!;
+        const b = sent.find(d => d.content.includes("B evidence"))!;
+        assert.ok(a.content.includes(output));
+        assert.match(a.reference, /Investigate A[\s\S]*Read only[\s\S]*Conclusion A/);
+        assert.doesNotMatch(a.reference, /command args|outside|BEGIN|Investigate B|Unrelated C/);
+        assert.match(b.reference, /Investigate B/);
+        assert.doesNotMatch(b.reference, /Investigate A|Oversize|Unrelated C/);
+    }, (_req, res, body) => {
+        sent.push(JSON.parse((body.input as { content: string }[])[0].content));
+        success(res);
+    });
 });
