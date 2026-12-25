@@ -7,7 +7,8 @@ import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurn
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
-import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
+import { piContextActive } from "./external-summary-surface.js";
+import { executeSearchContextTarget, resolveDecompress, resolvePiRecall } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
@@ -50,6 +51,7 @@ export function executeAnthropicProxyTool(toolName: string, args: Record<string,
     if (toolName === COMPRESS_TOOL_NAME) {
         return applyRanges(parseCompressInput(args), ctx);
     }
+    if (toolName === "recall" && piContextActive(ctx.session, ctx.config)) return resolvePiRecall(args, ctx);
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
     }
@@ -880,7 +882,7 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     const recommend = unpromptedGateOf(ctx.session).postComPressTail;
     if (remaining.length > 0) {
         if (!recommend) return "";
-        return `\n\nCurrent compressible ranges (use these refs exactly as listed):\n${formatRanges(remaining, [])}\n${ONE_CALL_HINT}`;
+        return `\n\nCurrent compressible ranges (use these refs exactly as listed):\n${formatRanges(remaining, [])}\n${piContextActive(ctx.session, ctx.config) ? "Batch completed ranges in one call." : ONE_CALL_HINT}`;
     }
     // A tier-distillation nudge means block-boundary compress calls (bN..bM) are
     // still actionable — a stop signal there would contradict the tier trigger.
@@ -1622,7 +1624,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
                 }
                 if (notes.length > 0) {
-                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
+                    const hint = piContextActive(ctx.session, ctx.config) ? "" : " — decompress({ imageRef }) restores pixels";
+                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")}${hint}]`;
                 }
             }
         }
@@ -1686,7 +1689,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const contentSource = ctx.messages.length > 0 && !piContextActive(ctx.session, ctx.config) ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
@@ -2023,7 +2026,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // BEFORE decompressing" guidance.
         // Model-facing receipt only — the log copy carries no excerpts by
         // design (#1718), so it keeps neither the fingerprints nor this note.
-        if (changedBlocks.length > 0) {
+        if (changedBlocks.length > 0 && !piContextActive(ctx.session, ctx.config)) {
             msg += "\nEvery summary is stored in full — to retrieve a specific detail from a new block, call search_context({ query }) first; decompress only if that doesn't answer it.";
         }
         // #189 staged compression (gated): a rewrite above the configured max

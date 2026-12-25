@@ -186,8 +186,8 @@ export function effectiveToolTimeoutMs(proxyBase: string, tool: string): number 
     return Math.max(TOOL_TIMEOUT_MS, advertised + TOOL_TIMEOUT_OVERHEAD_MARGIN_MS);
 }
 
-export async function fetchManifest(proxyBase: string, format: "anthropic" | "openai" = "anthropic"): Promise<ManifestTool[]> {
-    const { ok, status, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, undefined, MANIFEST_TIMEOUT_MS);
+export async function fetchManifest(proxyBase: string, format: "anthropic" | "openai" = "anthropic", agent?: string): Promise<ManifestTool[]> {
+    const { ok, status, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, agent === "pi" ? { headers: { "x-bili-plugin": agent } } : undefined, MANIFEST_TIMEOUT_MS);
     if (!ok || !json || typeof json !== "object") throw new Error(`manifest fetch failed: ${status}`);
     recordManifestToolDuration(proxyBase, json);
     if (format === "openai") {

@@ -1046,7 +1046,7 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
         if (prime !== undefined && prime.base === proxyBase) tools = await prime.tools;
         if (tools === undefined) {
             try {
-                tools = await fetchManifest(proxyBase);
+                tools = await fetchManifest(proxyBase, "anthropic", agent);
             } catch (err) {
                 state.retryAt = Date.now() + wait;
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): manifest fetch failed: ${err instanceof Error ? err.message : String(err)} — retrying in ${wait / 1000}s`);
@@ -1286,7 +1286,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // stays on wire mode (residual; the host would have to await us).
         const primeBase = detectProxyBase(undefined);
         if (primeBase !== undefined) {
-            state.manifestPrime = { base: primeBase, tools: fetchManifest(primeBase).then((t) => t, () => undefined) };
+            state.manifestPrime = { base: primeBase, tools: fetchManifest(primeBase, "anthropic", agent).then((t) => t, () => undefined) };
         }
         // #535: file-free routing — override provider baseUrls at load from
         // the launcher-passed manifest (see buildPiEnv). registerProvider is

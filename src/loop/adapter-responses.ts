@@ -550,7 +550,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         const fcName = typeof item.name === "string" ? item.name : "";
                         // absorb is deliberately outside PROXY_TOOL_NAMES (kernel ACP_TOOL_NAMES);
                         // without absorbName it would be raw-replayed as a real call and never executed.
-                        if (PROXY_TOOL_NAMES.has(fcName) || fcName === absorbName) {
+                        if (PROXY_TOOL_NAMES.has(fcName) || fcName === absorbName || (opts?.piRecall && fcName === "recall")) {
                             const itemId = typeof item.id === "string" ? item.id : "";
                             pending.set(itemId, {
                                 itemId,
@@ -661,7 +661,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 callId: fc.callId,
                                 arguments: fc.arguments,
                             } as ParsedStreamEvent;
-                        } else if (doneName.length > 0 && (PROXY_TOOL_NAMES.has(doneName) || doneName === absorbName)) {
+                        } else if (doneName.length > 0 && (PROXY_TOOL_NAMES.has(doneName) || doneName === absorbName || (opts?.piRecall && doneName === "recall"))) {
                             // #6056 safety net: an ACP-named call that was never buffered
                             // (nameless or otherwise uncorrelatable added event). It is bili's
                             // own surface — intercept it server-side and NEVER forward the raw

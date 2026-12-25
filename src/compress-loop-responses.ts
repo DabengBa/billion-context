@@ -4,6 +4,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import { lastCompressSuffix, withSessionLock, type Session } from "./session.js";
+import { piContextActive } from "./external-summary-surface.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
 import { log as loggerLog } from "./logger.js";
 import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
@@ -156,15 +157,16 @@ export async function compressLoopResponsesJson(
         const output = responsesJsonOutput(current);
         const extracted = extractResponsesTextTriggers(output.text);
         const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))].filter((call) => call.name.length > 0);
-        const proxyCalls = allCalls.filter((call) => PROXY_TOOL_NAMES.has(call.name));
-        const realCalls = allCalls.filter((call) => !PROXY_TOOL_NAMES.has(call.name));
-        const mutatingProxy = proxyCalls.filter((call) => MUTATING_PROXY_TOOLS.has(call.name));
+        const owned = (name: string) => PROXY_TOOL_NAMES.has(name) || (name === "recall" && piContextActive(ctx.session, ctx.config));
+        const proxyCalls = allCalls.filter(call => owned(call.name));
+        const realCalls = allCalls.filter(call => !owned(call.name));
+        const needsReply = proxyCalls.some(call => MUTATING_PROXY_TOOLS.has(call.name) || call.name === "recall");
         // #1459: the gate decides ONLY whether to re-request. Proxy tools are
         // executed in BOTH branches — mirroring the streaming loop, which runs
         // every proxy call before its `realCalls === 0` decision. A mixed
         // round (compress trigger + real tool call) executes the compress and
         // relays the response WITHOUT re-requesting, same as streaming.
-        if (mutatingProxy.length === 0 || realCalls.length > 0) {
+        if (!needsReply || realCalls.length > 0) {
             if (proxyCalls.length > 0) {
                 replaceResponsesJsonText(output.textParts, extracted.clean);
                 current = await surfaceProxyJson(current, proxyCalls, ctx);
@@ -183,13 +185,15 @@ export async function compressLoopResponsesJson(
             try {
                 args = JSON.parse(call.arguments) as Record<string, unknown>;
             } catch (error) {
-                // #1502: keep the raw string so corrupt compress arguments reach the kernel's lenient salvage ladder instead of {}.
-                loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed: ${String(error)} (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
                 rawArgs = call.arguments;
+                ctx.log(`[acp-proxy: invalid JSON for ${call.name} (${rawArgs.length} chars): ${String(error)}]`);
             }
-                const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
+            const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
-            if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
+            if (call.name === "recall") {
+                inputItems.push({ type: "function_call", name: call.name, call_id: call.callId, arguments: rawArgs === undefined ? call.arguments : "{}" },
+                    { type: "function_call_output", call_id: call.callId, output: toolResult.text });
+            } else if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
         }
         // #4166: no blanket re-voicing on this path. Everything bili pushes
         // above is born user; the resent client items keep their own voices —

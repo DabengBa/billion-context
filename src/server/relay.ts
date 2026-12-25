@@ -32,7 +32,7 @@ import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { findRoute, resolveDeclaredProtocol, resolveV1EgressDialect, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
+import { piContextActive, PI_CONTEXT_PROMPT, PI_BOUNDARY_NOTE, conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
@@ -2757,10 +2757,11 @@ async function forwardCapturedInner(
             // wire joins the absorb section with a plain "\n\n" (sysParts.join /
             // injectSystem parts join), so the non-responses rebuild keeps that
             // historical "\n\n" glue (probes P1-P3 verified byte parity there).
-            const absorbSection = absorbActive
+            const piContext = piContextActive(prepared.session, config);
+            const absorbSection = !piContext && absorbActive
                 ? buildAbsorbSystemPrompt(absorbToolName(loopConfig))
                 : "";
-            const blockOpsSection = blockOpsActive
+            const blockOpsSection = !piContext && blockOpsActive
                 ? buildBlockOpsSystemPrompt(textProtocol ? "hybrid" : "function")
                 : "";
             const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (parsedReq as { model?: string }).model ?? prepared.model, opts.compress).visibilityMarkers ?? true;
@@ -2781,8 +2782,8 @@ async function forwardCapturedInner(
             // between the compress prompt and the absorb section on every steady
             // prepare* path — the round-2 rebuild must keep that exact order or
             // the system-element prefix forks at every fold of an affected session.
-            const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
-            const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(textProtocol ? buildCompressHybridSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)), "hybrid")) : buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
+            const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? (piContext ? PI_BOUNDARY_NOTE : GENERATION_BOUNDARY_NOTE) : "";
+            const baseSystemPrompt = piContext ? PI_CONTEXT_PROMPT : withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(textProtocol ? buildCompressHybridSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)), "hybrid")) : buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
             // #6922: Responses goes through the shared section joiner (the
             // steady prepare-responses path calls the very same function), so
             // section order AND separators can no longer drift between the two

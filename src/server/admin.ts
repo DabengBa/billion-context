@@ -532,7 +532,12 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // tool descriptions follow the top-level promptPack while per-request system prompts
         // may still honor deeper provider/model levels.
         const packSurface = resolveCompressSurfaceDetailed(opts.compress ?? {});
-        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts);
+        // Register the native handler before provider reporting. The wire projection
+        // below the model-level config resolution decides whether it is visible.
+        const piRecall = req.headers["x-bili-plugin"] === "pi" && (opts.compress?.externalSummary?.enabled === true ||
+            Object.values(opts.routes).some(route => route.compress?.externalSummary?.enabled ||
+                Object.values(route.models ?? {}).some(model => model.compress?.externalSummary?.enabled)));
+        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders }), packSurface.surface.toolPrompts, piRecall);
     }
     if (req.method === "GET" && req.url?.split("?")[0] === "/__bili/plugin/snapshot") {
         return await handlePluginSnapshot(new URL(req.url, "http://localhost").searchParams.get("conversationId") ?? "", res);

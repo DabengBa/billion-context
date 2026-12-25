@@ -1,7 +1,7 @@
 import { collectBlockContent } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
 import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
-import { messageTimestampSections } from "./external-summary-surface.js";
+import { piContextActive, piRangeInput, messageTimestampSections } from "./external-summary-surface.js";
 import { configuredSummaryPlan } from "./external-summary-runtime.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
@@ -37,6 +37,20 @@ function withOptionalSummaries(input: unknown): unknown {
 /** Called under the host session lock; generation is separate from kernel commit. */
 export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
+    if (piContextActive(ctx.session, ctx.config)) {
+        const ranges = piRangeInput(input);
+        if (!ranges) return compressResult("[Compression FAILED: provide only ranges of {start, end, topic?}. Nothing compressed.]", "refused", 0);
+        const result = await applySummaryPlan(ranges, ctx, callId, signal);
+        if (result.outcome !== "applied" && /acp_status|summaryMaxChars|search_context|decompress|budget\.|maxSummaryLength/.test(result.text)) {
+            const blocks = result.blocksCreated;
+            return { ...result, text: `[Compression ${result.outcome === "refused" ? "FAILED" : "partial"}: ${blocks === undefined ? "no block count reported" : `${blocks} blocks created`}. Use current message refs only; wait for a fresh range before retrying.]` };
+        }
+        return result;
+    }
+    return applySummaryPlan(input, ctx, callId, signal);
+}
+
+async function applySummaryPlan(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
     // The plan rides the request Config rail (#833: ctx.config is the
     // session's effective Config — same cascade that produced the wire).
     const settings = (ctx.config as ResolvedKernelConfig).externalSummary;
@@ -73,7 +87,6 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     });
     const work: SummaryWork[] = [];
     const valid: ParsedRange[] = [];
-    let hasProbeChanges = false;
     // Kernel protection and aggregate size checks must see the complete batch.
     const probes = resolved.translatedRanges.map((range, index) => {
         const maximum = Math.min(ctx.config.compress.maxSummaryLength, range.summaryMaxChars ?? Infinity);
@@ -82,13 +95,14 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     });
     const preview = ctx.core.applyCompression({ messages, state, config: ctx.config, ranges: probes });
     const before = new Map(state.blocks.map((block) => [block.blockId, block]));
+    const changed = preview.state.blocks.filter(b => before.get(b.blockId)?.summary !== b.summary);
     const source = messages.map((message) => ({ ...message, text:
         `[${state.messageRefs.byRaw[message.id] ?? message.id}] ${message.text ?? ""}` }));
     for (const [index, range] of parsed.ranges.entries()) {
-        const blocks = preview.state.blocks.filter((candidate) => candidate.summary === probes[index].summary
-            && before.get(candidate.blockId)?.summary !== candidate.summary);
+        // The kernel appends media handles after the supplied summary.
+        const probe = probes[index].summary;
+        const blocks = changed.filter(b => b.summary === probe || b.summary.startsWith(`${probe}\n\nMEDIA REFS`));
         if (blocks.length === 0) continue;
-        hasProbeChanges = true;
         const content = blocks.map((block) => {
             const collected = collectBlockContent(state, block, source, { full: false }).text;
             if (collected.trim()) return collected;
@@ -120,7 +134,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         // or a kernel refusal; the normal path supplies that truthful receipt.
         // If a probe changed state but yielded no content, never fold a hint
         // without the configured external summary.
-        if (!hasProbeChanges) return applyRanges({ ...parsed, ranges: probes }, ctx);
+        if (changed.length === 0) return applyRanges({ ...parsed, ranges: probes }, ctx);
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
     }
     const batch = await plan.summarize(work, signal);
@@ -160,7 +174,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     // including budget and parse failures that knob cannot help. #6905 rides
     // the same line with the consecutive-failure guard (recovery after repair).
     if (successful.length === 0) {
-        const advice = externalSummaryFailureAdvice(batch);
+        const advice = piContextActive(ctx.session, ctx.config) ? "leave the original ranges intact and continue working" : externalSummaryFailureAdvice(batch);
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
     }
