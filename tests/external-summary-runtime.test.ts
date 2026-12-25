@@ -939,3 +939,29 @@ test("Pi batch samples each turn independently without clipping tool output", as
         success(res);
     });
 });
+
+test("Pi mixed history preserves chronology, verbatim evidence and source refs", async () => {
+    let request!: { input: { content: string }[]; instructions: string };
+    await fixture(async (_base, settings) => {
+        const ctx = context(settings);
+        ctx.session.metadata.pluginAgent = "pi";
+        const [assistant, user] = ctx.messages;
+        const evidence = `Earlier test failure: from reference m00154–m00157\n${RAW}`;
+        ctx.messages = [{ ...assistant, id: "failed", text: evidence }, { ...assistant, id: "edited" },
+            { ...assistant, id: "status", text: `Latest git status: clean\n${RAW}` }, user];
+        const { core, session, messages, config } = ctx;
+        const { state } = core.processTurn({ messages, state: session.state, config, tokenCount: 30000 });
+        const refs = state.messageRefs.byRaw;
+        session.state = core.applyCompression({ messages, state, config, ranges: [{ startRef: refs.edited, endRef: refs.edited,
+            summary: `Later CSS split. ${SUMMARY} (from reference m00154–m00157)` }] }).state;
+        const result = await applyConfiguredCompression({ ranges: [{ start: refs.failed, end: refs.status }] }, ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        const { content } = JSON.parse(request.input[0].content);
+        assert.ok(content.includes(evidence));
+        assert.match(content, /Earlier test failure[\s\S]*Later CSS split[\s\S]*Latest git status/);
+        assert.equal(content.split("Later CSS split").length, 2);
+        assert.match(request.instructions, /earlier failure to a later edit/i);
+        assert.match(request.instructions, /reverted edits/i);
+        assert.match(request.instructions, /from reference/i);
+    }, (_req, res, body) => { request = body as typeof request; success(res); });
+});
